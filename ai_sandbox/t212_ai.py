@@ -85,6 +85,11 @@ class T212AIError(Exception):
         self.status = status
         self.body = body
 
+    @property
+    def order_uncertain(self) -> bool:
+        """No clear answer from the broker: the order may or may not have been placed."""
+        return isinstance(self.body, dict) and bool(self.body.get("order_uncertain"))
+
 
 def _remember_max_open_qty(t212_code: str, broker_max_total: float) -> None:
     """Cache broker max position size learned from a reject or instruments map."""
@@ -334,7 +339,12 @@ async def request(method: str, path: str, json_body: dict[str, Any] | None = Non
     for attempt in range(3):
         try:
             status, body = await loop.run_in_executor(None, _do_request, method, url, json_body)
+        except T212AIError:
+            raise
         except Exception as exc:
+            if method == "POST":
+                # The broker may have taken the order: sending it again could buy or sell twice.
+                raise T212AIError(0, {"detail": f"network: {exc}", "order_uncertain": True}) from exc
             last_err = exc
             await asyncio.sleep(1.5 * (attempt + 1))
             continue
@@ -351,6 +361,8 @@ async def request(method: str, path: str, json_body: dict[str, Any] | None = Non
             return body
         if status in (401, 403):
             raise T212AIError(status, body)
+        if method == "POST" and (status == 408 or status >= 500):
+            raise T212AIError(status, {"detail": f"HTTP {status}: {str(body)[:200]}", "order_uncertain": True})
         if status == 408 and attempt == 0:
             await asyncio.sleep(1.0)
             continue

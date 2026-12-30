@@ -7,6 +7,7 @@ Ramping trail: 1s tick when AI_CANDLE_PROFIT_ON_TICK=1 (+7.5% arm, ratchet floor
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -71,6 +72,46 @@ def _append_tick(trade_id: int, *, entry: float, price: float) -> None:
         _log.debug("candle tick append failed trade_id=%s", trade_id)
 
 
+_SELL_RETRY_FIRST_SECONDS = 5.0
+_SELL_RETRY_MAX_SECONDS = 30.0
+
+
+async def _sell_until_accepted(
+    *,
+    mgr: SlotManager,
+    trade_id: int,
+    ticker: str,
+    exit_px: float,
+    reason: str,
+    audit_extra: dict[str, Any],
+) -> None:
+    """Once an exit is due keep selling until the broker takes it: nothing else guards the position.
+
+    Each try reads the broker's quantity first, so a sell that did go through is not sent again.
+    The setup stays open in SQL meanwhile, so a restart picks the exit up again.
+    """
+    wait = _SELL_RETRY_FIRST_SECONDS
+    while True:
+        slot = _slot_by_trade(mgr, trade_id)
+        if slot is None or slot.state != "ACTIVE":
+            return  # already sold, or the reconciler closed it
+        try:
+            if await _send_market_sell(
+                slot, mgr, str(slot.ticker or ticker), exit_px, reason, audit_extra=audit_extra
+            ):
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _log.exception("candle exit sell failed %s trade_id=%s", ticker, trade_id)
+        _log.error(
+            "candle exit NOT SOLD yet %s trade_id=%s reason=%s: trying again in %.0fs",
+            ticker, trade_id, reason, wait,
+        )
+        await asyncio.sleep(wait)
+        wait = min(wait * 2, _SELL_RETRY_MAX_SECONDS)
+
+
 async def _apply_exit(
     *,
     setup_id: int,
@@ -83,22 +124,20 @@ async def _apply_exit(
 ) -> None:
     if step.action != "exit" or not trade_id:
         return
-    slot = _slot_by_trade(mgr, int(trade_id))
-    if slot and exit_px > 0:
-        await _send_market_sell(
-            slot,
-            mgr,
-            str(slot.ticker or ticker),
-            exit_px,
-            step.outcome or "candle_exit",
-            audit_extra={
-                "candle_model": True,
-                "setup_id": setup_id,
-                "outcome": step.outcome,
-                "exit_close": exit_px,
-                "levels": step.levels.to_dict(),
-            },
-        )
+    await _sell_until_accepted(
+        mgr=mgr,
+        trade_id=int(trade_id),
+        ticker=ticker,
+        exit_px=exit_px,
+        reason=step.outcome or "candle_exit",
+        audit_extra={
+            "candle_model": True,
+            "setup_id": setup_id,
+            "outcome": step.outcome,
+            "exit_close": exit_px,
+            "levels": step.levels.to_dict(),
+        },
+    )
     trade.state = cm.STATE_CLOSED
     _persist_setup(
         setup_id,
@@ -463,21 +502,19 @@ async def run_setup(
                     alert_number=alert_number,
                     entry_ctx=entry_ctx,
                 ):
-                    slot = _slot_by_trade(mgr, int(trade_id))
-                    if slot:
-                        await _send_market_sell(
-                            slot,
-                            mgr,
-                            str(slot.ticker or ticker),
-                            px_f,
-                            "momentum_scratch_90s",
-                            audit_extra={
-                                "candle_model": True,
-                                "setup_id": setup_id,
-                                "peak_unreal_pct": peak_unreal_pct,
-                                "alert_number": alert_number,
-                            },
-                        )
+                    await _sell_until_accepted(
+                        mgr=mgr,
+                        trade_id=int(trade_id),
+                        ticker=ticker,
+                        exit_px=px_f,
+                        reason="momentum_scratch_90s",
+                        audit_extra={
+                            "candle_model": True,
+                            "setup_id": setup_id,
+                            "peak_unreal_pct": peak_unreal_pct,
+                            "alert_number": alert_number,
+                        },
+                    )
                     trade.state = cm.STATE_CLOSED
                     _persist_setup(
                         setup_id,
@@ -513,6 +550,17 @@ async def run_setup(
                             mgr=mgr,
                             trade_lock=trade_lock,
                         )
+                        if opened is None:
+                            opened = await adopt_broker_fill_for_setup(
+                                setup_id=int(setup_id),
+                                ticker=ticker,
+                                alert_price=float(trade.levels.alert_price or alert_price),
+                                alert_id=int(row["alert_id"]) if row.get("alert_id") else None,
+                                mgr=mgr,
+                                trade_lock=trade_lock,
+                                entry_meta=entry_meta or None,
+                            )
+                            slot_monitor_started = opened is not None
                         if opened is None:
                             _persist_setup(
                                 setup_id,
@@ -671,6 +719,17 @@ def _update_trade_levels(trade_id: int, levels: cm.CandleLevels, state: str) -> 
     )
 
 
+def _linked_trade(setup_id: int) -> tuple[int, int, float] | None:
+    """The open trade the reconciler has already linked to this setup, if any."""
+    setup = db.candle_setup_get(setup_id)
+    if not setup or not setup.get("trade_id"):
+        return None
+    t = db.fetchone(
+        "SELECT id, slot, entry_price FROM trades WHERE id=? AND status='OPEN'", (int(setup["trade_id"]),)
+    )
+    return (int(t["id"]), int(t["slot"]), float(t["entry_price"])) if t else None
+
+
 async def adopt_broker_fill_for_setup(
     *,
     setup_id: int,
@@ -678,12 +737,18 @@ async def adopt_broker_fill_for_setup(
     alert_price: float,
     alert_id: int | None,
     mgr: SlotManager,
-    trade_lock: asyncio.Lock,
+    trade_lock: asyncio.Lock | None,
     entry_meta: dict[str, Any] | None = None,
     qty_hint: float | None = None,
     entry_hint: float | None = None,
 ) -> tuple[int, int, float] | None:
-    """Broker shows a long but SQL/setup missed the fill — adopt and link candle setup."""
+    """Broker shows a long but SQL/setup missed the fill — adopt and link candle setup.
+
+    trade_lock=None means the caller already holds the engine's trade lock (it cannot be taken twice).
+    """
+    linked = _linked_trade(setup_id)
+    if linked:
+        return linked
     t212_code = t212_ai.resolve_ticker(ticker) or ticker
     min_q = t212_ai.minimum_buy_quantity(t212_code)
     fq: float | None = None
@@ -700,10 +765,12 @@ async def adopt_broker_fill_for_setup(
         return None
 
     gap = config.candle_entry_gap_pct()
-    async with trade_lock:
+    async with trade_lock if trade_lock is not None else contextlib.nullcontext():
         setup_row = db.candle_setup_get(setup_id)
-        if not setup_row or setup_row.get("trade_id"):
+        if not setup_row:
             return None
+        if setup_row.get("trade_id"):
+            return _linked_trade(setup_id)
 
         slot = await mgr.find_open_slot()
         if not slot:
@@ -914,43 +981,47 @@ async def _open_position(
         try:
             order = await t212_ai.place_market(t212_code, quantity)
         except t212_ai.T212AIError as exc:
-            t212_ai.clear_pending_entry(t212_code)
-            brief = str(exc)[:220]
-            if isinstance(exc.body, dict):
-                for k in ("description", "detail", "message", "errorMessage"):
-                    v = exc.body.get(k)
-                    if v:
-                        brief = str(v)[:220]
-                        break
-            kind = "close_only_mode" if t212_ai.is_close_only_error(exc.body) else "order_reject"
-            if kind == "close_only_mode":
+            if not exc.order_uncertain:
+                t212_ai.clear_pending_entry(t212_code)
+                brief = str(exc)[:220]
+                if isinstance(exc.body, dict):
+                    for k in ("description", "detail", "message", "errorMessage"):
+                        v = exc.body.get(k)
+                        if v:
+                            brief = str(v)[:220]
+                            break
+                kind = "close_only_mode" if t212_ai.is_close_only_error(exc.body) else "order_reject"
+                if kind == "close_only_mode":
+                    try:
+                        db.t212_blacklist_add(
+                            ticker,
+                            reason="CLOSE_ONLY",
+                            detail=brief[:500] if brief else None,
+                            t212_instrument=t212_code or None,
+                        )
+                    except Exception:
+                        _log.exception("t212_blacklist_add CLOSE_ONLY %s", ticker)
                 try:
-                    db.t212_blacklist_add(
-                        ticker,
-                        reason="CLOSE_ONLY",
-                        detail=brief[:500] if brief else None,
-                        t212_instrument=t212_code or None,
+                    db.record_candle_entry_rejected(
+                        slot_index=slot.index,
+                        ticker=ticker,
+                        t212_code=t212_code,
+                        alert_id=alert_id,
+                        entry=entry,
+                        stop=stop,
+                        quantity=float(quantity),
+                        brief=brief,
+                        kind=kind,
+                        http_status=int(exc.status or 0),
+                        body=exc.body,
                     )
                 except Exception:
-                    _log.exception("t212_blacklist_add CLOSE_ONLY %s", ticker)
-            try:
-                db.record_candle_entry_rejected(
-                    slot_index=slot.index,
-                    ticker=ticker,
-                    t212_code=t212_code,
-                    alert_id=alert_id,
-                    entry=entry,
-                    stop=stop,
-                    quantity=float(quantity),
-                    brief=brief,
-                    kind=kind,
-                    http_status=int(exc.status or 0),
-                    body=exc.body,
-                )
-            except Exception:
-                _log.exception("candle broker reject history %s", ticker)
-            _log.warning("candle entry rejected %s: %s", ticker, brief)
-            return None
+                    _log.exception("candle broker reject history %s", ticker)
+                _log.warning("candle entry rejected %s: %s", ticker, brief)
+                return None
+            # It may have been placed: never send it again, wait for the fill to show instead.
+            _log.error("candle entry %s: no clear answer from the broker, checking for a fill", ticker)
+            order = {}
 
         if order.get("stub"):
             t212_ai.clear_pending_entry(t212_code)

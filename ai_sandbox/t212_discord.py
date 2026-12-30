@@ -136,7 +136,12 @@ async def request(method: str, path: str, json_body: dict[str, Any] | None = Non
     for attempt in range(3):
         try:
             status, body = await loop.run_in_executor(None, _do_request, method, url, json_body)
+        except T212DiscordError:
+            raise
         except Exception as exc:
+            if method == "POST":
+                # The broker may have taken the order: sending it again could buy or sell twice.
+                raise T212DiscordError(0, {"detail": f"network: {exc}", "order_uncertain": True}) from exc
             last_err = exc
             await asyncio.sleep(1.5 * (attempt + 1))
             continue
@@ -152,6 +157,8 @@ async def request(method: str, path: str, json_body: dict[str, Any] | None = Non
             return body
         if status in (401, 403):
             raise T212DiscordError(status, body)
+        if method == "POST" and (status == 408 or status >= 500):
+            raise T212DiscordError(status, {"detail": f"HTTP {status}: {str(body)[:200]}", "order_uncertain": True})
         if status == 408 and attempt == 0:
             await asyncio.sleep(1.0)
             continue

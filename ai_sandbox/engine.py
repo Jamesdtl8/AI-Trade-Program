@@ -608,7 +608,7 @@ class Engine:
                 alert_price=alert_px,
                 alert_id=int(setup["alert_id"]) if setup.get("alert_id") else None,
                 mgr=self.mgr,
-                trade_lock=self._trade_lock,
+                trade_lock=None,  # the reconciler holds it here
                 entry_meta=entry_meta if isinstance(entry_meta, dict) else None,
                 qty_hint=qty,
                 entry_hint=broker_avgp.get(pt),
@@ -710,7 +710,7 @@ class Engine:
                 alert_price=alert_px,
                 alert_id=int(failed_setup["alert_id"]) if failed_setup.get("alert_id") else None,
                 mgr=self.mgr,
-                trade_lock=self._trade_lock,
+                trade_lock=None,  # the reconciler holds it here
                 entry_meta=entry_meta if isinstance(entry_meta, dict) else None,
                 qty_hint=qty,
                 entry_hint=float(avg_price) if avg_price else None,
